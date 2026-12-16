@@ -10,7 +10,7 @@
 |---|---|
 | OpenAI 网络 | 系统代理、TUN 网卡、DNS、`chatgpt.com` 出口、`auth.openai.com` 可达性 |
 | OpenAI 授权 | 凭据方式 / 到期时间 / 历史 403 / `codex/models` token 探测 |
-| Gemini 网络 | **Gemini 出口地区判定**、**TUN 网卡模式判定**、Google 端点可达性 |
+| Gemini 网络 | **Gemini 出口地区判定**（Cloudflare trace）、**Gemini 地区实测**（经 agy.exe 真实发一条最小请求，Google 返回 400 `User location is not supported` 时直接判网络问题）、**TUN 网卡模式判定**、Google 端点可达性 |
 | Gemini 授权 | 凭据方式 / 到期 / `tokeninfo` 探测 / 日志中的 Gemini 报错 |
 
 判定规则：
@@ -31,8 +31,8 @@
 
 ## 下载
 
-- Release（Windows 单文件 exe）：https://github.com/ggggoq/ai-model-diagnosis/releases/tag/v1.0.0
-- 直接下载 exe：https://github.com/ggggoq/ai-model-diagnosis/releases/download/v1.0.0/ai-model-diagnosis.exe
+- Release（Windows 单文件 exe）：https://github.com/ggggoq/ai-model-diagnosis/releases/latest
+- 直接下载 exe：https://github.com/ggggoq/ai-model-diagnosis/releases/latest/download/ai-model-diagnosis.exe
 
 ## 使用
 

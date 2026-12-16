@@ -11,6 +11,7 @@ AI模型出错诊断（支持 OpenCode / DeepSeek Harness；检测 GPT 与 Gemin
   Gemini 网络: DNS generativelanguage.googleapis.com / 三处 Google 端点可达性
               + 出口地区判定（Gemini 对出口国家/地区敏感，不支持地区直接标红）
               + TUN 网卡模式判定
+              + 模型实测（agy.exe，Google 返回 400 User location is not supported 直接判网络问题）
   Gemini 授权: 凭据 method / 过期 / tokeninfo 探测 / 日志里的 Gemini 报错
 
   任一网络层不通            -> 网络问题
@@ -236,11 +237,76 @@ def check_network():
     return r
 
 
+# ---------------------------------------------------------------- Gemini 实测（agy）
+def find_agy():
+    p = os.path.join(os.environ.get("LOCALAPPDATA", ""), "agy", "bin", "agy.exe")
+    return p if p and os.path.exists(p) else None
+
+
+def _clean_proxy_env():
+    env = {k: v for k, v in os.environ.items()
+           if k.lower() not in ("http_proxy", "https_proxy", "all_proxy")}
+    env["NO_COLOR"] = "1"
+    return env
+
+
+def pick_agy_model(agy):
+    """从 agy models 里挑一个低档 Gemini 模型做最小实测，拿不到就回退默认名"""
+    try:
+        out = subprocess.run(
+            [agy, "models"], capture_output=True, text=True, encoding="utf-8",
+            errors="ignore", timeout=30, creationflags=CREATE_NO_WINDOW,
+            env=_clean_proxy_env()).stdout or ""
+        for line in out.splitlines():
+            m = re.match(r"^\s*([\w.-]+)\s{2,}(.+)$", line)
+            if m and "gemini" in m.group(1).lower() and m.group(1).lower().endswith("-low"):
+                return m.group(1)
+    except Exception:
+        pass
+    return "gemini-4-neon-low"
+
+
+def smoke_gemini_via_agy(agy, model, timeout=45):
+    """按 antigravity-cli 插件的方式发一条最小请求，拿真实返回判断 Google 是否拒绝当前地区/授权"""
+    payload = json.dumps({"event": "user", "message": {"content": "Reply with exactly: ok"}})
+    settings = json.dumps({"toolPermission": "strict", "allowNonWorkspaceAccess": False,
+                           "modelProvider": "", "useG1Credits": False})
+    args = [agy, "--model", model, "--mode", "plan", "--disable-slash-commands",
+            "--settings", settings, "--input-format", "stream-json", "--output-format", "stream-json"]
+    work = os.path.join(os.environ.get("LOCALAPPDATA", ""), "ChatModelTools", "provider-work")
+    t0 = time.time()
+    try:
+        r = subprocess.run(args, input=payload + "\n", capture_output=True, text=True,
+                           encoding="utf-8", errors="ignore", timeout=timeout,
+                           creationflags=CREATE_NO_WINDOW, env=_clean_proxy_env(),
+                           cwd=work if os.path.isdir(work) else None)
+    except Exception as e:
+        return {"ok": False, "error": "%s: %s" % (type(e).__name__, e), "time": time.time() - t0, "model": model}
+    out = (r.stdout or "") + "\n" + (r.stderr or "")
+    result = None
+    for line in out.splitlines():
+        s = line.strip()
+        if s.startswith("{") and "result" in s and "event" in s:
+            try:
+                o = json.loads(s)
+                if o.get("event") == "result":
+                    result = o.get("result") or {}
+            except Exception:
+                pass
+    if result is not None:
+        err = result.get("error") or ""
+        status = str(result.get("status") or "").upper()
+        ok = (status != "ERROR") and not err and bool(str(result.get("response") or "").strip())
+        return {"ok": ok, "error": err, "status": status, "time": time.time() - t0, "model": model}
+    m = re.search(r"error:\s*(.+)", out)
+    return {"ok": False, "error": (m.group(1).strip() if m else out.strip()[-200:]), "time": time.time() - t0, "model": model}
+
+
 def check_gemini_network():
     r = {"checks": [], "ok": False, "region": None, "region_ok": None, "region_blocked": False}
     c = r["checks"]
 
-    # Gemini 地区判定（放最前，出口地区不对时一眼可见）
+    # 出口地区（Cloudflare trace 仅作参考；Google 自己的地区判定以「Gemini 模型实测」为准）
     tr = http_probe(TRACE_URL, timeout=8)
     if tr["reachable"] and tr["status"] == 200:
         loc, ip = parse_trace(tr["body"])
@@ -250,16 +316,16 @@ def check_gemini_network():
             if loc in GEMINI_UNSUPPORTED_REGIONS:
                 r["region_ok"] = False
                 r["region_blocked"] = True
-                c.append(("bad", "Gemini 地区判定",
+                c.append(("bad", "Gemini 出口地区",
                           "出口 %s %s（IP %s）—— Gemini 不支持该地区，请换节点到 JP / SG / US / TW 等" % (loc, name, ip)))
             else:
                 r["region_ok"] = True
-                c.append(("ok", "Gemini 地区判定",
+                c.append(("ok", "Gemini 出口地区",
                           "出口 %s %s（IP %s）—— 支持地区 ✅" % (loc, name, ip)))
         else:
-            c.append(("warn", "Gemini 地区判定", "trace 未返回地区字段"))
+            c.append(("warn", "Gemini 出口地区", "trace 未返回地区字段"))
     else:
-        c.append(("bad", "Gemini 地区判定", "无法获取出口地区: %s" % (tr.get("error") or tr.get("status"))))
+        c.append(("bad", "Gemini 出口地区", "无法获取出口地区: %s" % (tr.get("error") or tr.get("status"))))
 
     # TUN 网卡模式判定（Gemini 走 TUN 时整机流量都被接管；仅系统代理则只认代理的应用生效）
     tun = tun_adapters()
@@ -300,8 +366,42 @@ def check_gemini_network():
     else:
         c.append(("bad", "accounts.google.com", "不可达  %s" % (gg.get("error") or gg.get("status"))))
 
-    r["ok"] = (gl["reachable"] and tk["reachable"] and gg["reachable"] and gg["status"] == 200
-               and not r["region_blocked"] and not mode_bad)
+    reachable = (gl["reachable"] and tk["reachable"] and gg["reachable"] and gg["status"] == 200)
+    r["reachable"] = reachable
+
+    # 真实调用实测（走 OpenCode antigravity-cli 的 agy.exe 路径）：Google 自己的地区判定以它为准。
+    # Cloudflare trace 显示 JP 也不代表 Google API 认可该出口（会返回 400 User location is not supported）。
+    agy = find_agy()
+    r["agy"] = agy
+    if agy:
+        model = pick_agy_model(agy)
+        sm = smoke_gemini_via_agy(agy, model)
+        r["smoke"] = sm
+        r["smoke_model"] = model
+        if sm["ok"]:
+            c.append(("ok", "Gemini 地区实测", "%s 正常返回  %.1fs —— Google 接受当前出口 ✅" % (model, sm["time"])))
+        else:
+            emsg = (sm.get("error") or "未知错误").strip()
+            low = emsg.lower()
+            if "location is not supported" in low or "failed_precondition" in low:
+                r["region_blocked"] = True
+                r["region_blocked_by_google"] = True
+                r["smoke_blocked"] = True
+                c.append(("bad", "Gemini 地区实测",
+                          "%s 被 Google 拒：User location is not supported（400）—— 当前出口被 Google 判为不支持地区，换节点/线路" % model))
+            elif any(k in low for k in ("401", "403", "unauthenticated", "permission_denied", "scope", "login")):
+                r["model_auth_fail"] = True
+                r["model_error"] = emsg[:160]
+                r["smoke_blocked"] = True
+                c.append(("bad", "Gemini 地区实测", "%s 授权被拒: %s" % (model, emsg[:150])))
+            else:
+                r["smoke_blocked"] = True
+                c.append(("bad", "Gemini 地区实测", "%s 失败: %s" % (model, emsg[:150])))
+    else:
+        c.append(("warn", "Gemini 地区实测", "未找到 agy.exe，跳过真实调用实测"))
+
+    r["ok"] = (reachable and not r["region_blocked"] and not mode_bad
+               and not r.get("smoke_blocked") and not r.get("model_auth_fail"))
     return r
 
 
@@ -646,15 +746,21 @@ def diagnose_all():
     net = check_network()
     auth = check_auth(net["ok"])
     gnet = check_gemini_network()
-    gauth = check_gemini_auth(gnet["ok"])
+    gauth = check_gemini_auth(gnet.get("reachable", gnet["ok"]))
 
-    if not net["ok"] or not gnet["ok"]:
+    if gnet.get("model_auth_fail"):
+        verdict, tag = "授权问题（Gemini 模型实测被拒：%s）" % gnet.get("model_error", "")[:80], "bad"
+    elif not net["ok"] or not gnet["ok"]:
         parts = []
         if not net["ok"]:
             parts.append("OpenAI 链路不通")
         if not gnet["ok"]:
-            if gnet.get("region_blocked"):
+            if gnet.get("region_blocked_by_google"):
+                parts.append("Gemini 模型实测被 Google 拒：User location is not supported（地区判定不通过，请换节点/线路）")
+            elif gnet.get("region_blocked"):
                 parts.append("Gemini 出口地区 %s 不支持，请换节点" % gnet.get("region"))
+            elif gnet.get("smoke_blocked"):
+                parts.append("Gemini 模型实测调用失败")
             else:
                 parts.append("Gemini 链路不通")
         verdict, tag = "网络问题（%s）" % "；".join(parts), "bad"
