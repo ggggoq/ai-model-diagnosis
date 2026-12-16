@@ -28,6 +28,12 @@
 
 两者都不存在时只做网络检测，不会误报授权故障。
 
+
+## 下载
+
+- Release（Windows 单文件 exe）：https://github.com/ggggoq/ai-model-diagnosis/releases/tag/v1.0.0
+- 直接下载 exe：https://github.com/ggggoq/ai-model-diagnosis/releases/download/v1.0.0/ai-model-diagnosis.exe
+
 ## 使用
 
 - **直接运行**：双击 `AI模型出错诊断.exe`（或 `AI模型出错诊断.pyw`），自动检测

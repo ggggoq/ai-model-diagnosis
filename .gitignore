@@ -4,3 +4,4 @@ spec/
 __pycache__/
 *.pyc
 诊断结果.txt
+legacy/
